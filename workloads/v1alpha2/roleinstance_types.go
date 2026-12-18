@@ -173,14 +173,14 @@ type RoleInstanceStatus struct {
 	// newest ControllerRevision.
 	CollisionCount *int32 `json:"collisionCount,omitempty"`
 
-	// InPlaceUpdateContainerBaselines records the pre-update baseline for
-	// containers that were in-place updated. Outer key is pod name, inner key
-	// is container name.
-	// Set by the Update flow when an in-place update is performed.
-	// Baselines for deleted pods are garbage-collected when all replicas converge.
-	// Baselines for existing pods are retained and naturally overwritten on next update.
-	// Used by shouldRecreateInstance to distinguish expected container restarts
-	// (from in-place image changes) from real crashes.
+	// RestartContainerBaselines records per-container restart baselines (pod to
+	// container) for expected in-place update or pre-Ready restarts. Authoritative
+	// over InPlaceUpdateContainerBaselines.
+	// +optional
+	RestartContainerBaselines map[string]map[string]ContainerUpdateBaseline `json:"restartContainerBaselines,omitempty"`
+
+	// InPlaceUpdateContainerBaselines is a legacy mirror of RestartContainerBaselines,
+	// dual-written for rollback compatibility. Deprecated: Use RestartContainerBaselines instead.
 	// +optional
 	InPlaceUpdateContainerBaselines map[string]map[string]ContainerUpdateBaseline `json:"inPlaceUpdateContainerBaselines,omitempty"`
 
@@ -234,13 +234,63 @@ type RoleInstanceStatus struct {
 	LastPhaseCompleteGeneration int64 `json:"lastPhaseCompleteGeneration,omitempty"`
 }
 
-// ContainerUpdateBaseline records the pre-update state of a container for
-// distinguishing expected restarts (from in-place image changes) from real crashes.
+// GetRestartContainerBaselines returns the effective per-container restart
+// baselines. RestartContainerBaselines is authoritative when populated; the
+// legacy InPlaceUpdateContainerBaselines serves as a fallback during upgrades.
+func (s *RoleInstanceStatus) GetRestartContainerBaselines() map[string]map[string]ContainerUpdateBaseline {
+	if s == nil {
+		return nil
+	}
+	if len(s.RestartContainerBaselines) > 0 {
+		return s.RestartContainerBaselines
+	}
+	return s.InPlaceUpdateContainerBaselines
+}
+
+// SetRestartContainerBaselines dual-writes baselines to both
+// RestartContainerBaselines and the legacy InPlaceUpdateContainerBaselines so
+// both newer and rolled-back controllers see the same restart allowances.
+// Passing nil or an empty map clears both fields.
+func (s *RoleInstanceStatus) SetRestartContainerBaselines(baselines map[string]map[string]ContainerUpdateBaseline) {
+	if s == nil {
+		return
+	}
+	if len(baselines) == 0 {
+		s.RestartContainerBaselines = nil
+		s.InPlaceUpdateContainerBaselines = nil
+		return
+	}
+	s.RestartContainerBaselines = cloneContainerBaselines(baselines)
+	s.InPlaceUpdateContainerBaselines = cloneContainerBaselines(baselines)
+}
+
+func cloneContainerBaselines(src map[string]map[string]ContainerUpdateBaseline) map[string]map[string]ContainerUpdateBaseline {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]map[string]ContainerUpdateBaseline, len(src))
+	for podName, containers := range src {
+		if len(containers) == 0 {
+			continue
+		}
+		cCopy := make(map[string]ContainerUpdateBaseline, len(containers))
+		for cName, b := range containers {
+			cCopy[cName] = b
+		}
+		dst[podName] = cCopy
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	return dst
+}
+
+// ContainerUpdateBaseline records a container's baseline state for ignoring
+// expected restarts from in-place image updates or pre-Ready startup.
 type ContainerUpdateBaseline struct {
-	// RestartCount is the container's RestartCount before the in-place update.
+	// RestartCount is the container's baseline RestartCount (pre-update or first-Ready).
 	RestartCount int32 `json:"restartCount"`
-	// ImageID is the container's ImageID before the in-place update.
-	// Used to determine if the image actually changed for this container.
+	// ImageID is the container's baseline ImageID; a later image change grants +1 restart.
 	ImageID string `json:"imageID,omitempty"`
 }
 
@@ -365,6 +415,12 @@ const (
 	// ReasonInstanceInsufficientResources reports insufficient resources for Pod scheduling.
 	ReasonInstanceInsufficientResources = "InsufficientResources"
 
+	// ReasonGroupRestartBudgetExceeded reports that the group restart budget is
+	// exhausted and automatic recovery is suppressed. This is the canonical
+	// spelling; constants.ProgressingReasonGroupRestartBudgetExceeded documents
+	// the same value for the status-reason family.
+	ReasonGroupRestartBudgetExceeded = "GroupRestartBudgetExceeded"
+
 	// ReasonPodOperationUnclassified reports an operation failure whose family cannot be
 	// determined yet.
 	ReasonPodOperationUnclassified = "PodOperationUnclassified"
@@ -407,6 +463,7 @@ type RoleInstanceCondition struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=rins,path=roleinstances,scope=Namespaced
 // +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type=='RoleInstanceReady')].status",description="Overall readiness status"
+// +kubebuilder:printcolumn:name="DEGRADED",type="string",JSONPath=".status.conditions[?(@.type=='Degraded')].status",description="Whether automatic recovery is exhausted"
 // +kubebuilder:printcolumn:name="PHASE",type="string",JSONPath=".status.phase",description="Instance-level lifecycle phase"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp",description="CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC."
 

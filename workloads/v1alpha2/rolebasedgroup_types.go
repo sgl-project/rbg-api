@@ -147,6 +147,8 @@ type RollingUpdate struct {
 	Type UpdateStrategyType `json:"type,omitempty"`
 
 	// Partition indicates the ordinal at which the role should be partitioned for updates.
+	// A percentage of replicas rounds up, and the result must be less than replicas (100% is rejected).
+	// Set paused to hold every replica.
 	// +optional
 	// +kubebuilder:default=0
 	Partition *intstr.IntOrString `json:"partition,omitempty"`
@@ -385,16 +387,9 @@ func (r *RoleSpec) GetWorkloadSpec() WorkloadSpec {
 			Kind:       wt[idx+1:],
 		}
 	}
-	// Fallback: derive default from the canonical constant to avoid drift.
-	defaultWT := constants.RoleInstanceSetWorkloadType
-	idx = strings.LastIndex(defaultWT, "/")
-	if idx > 0 {
-		return WorkloadSpec{
-			APIVersion: defaultWT[:idx],
-			Kind:       defaultWT[idx+1:],
-		}
-	}
-	// Defensive fallback if the default constant is ever malformed.
+	// A value that is not in that form is not a canonical selector: return an
+	// empty spec so admission and the reconciler factory reject it instead of
+	// silently treating it as the default workload type.
 	return WorkloadSpec{}
 }
 
@@ -458,8 +453,8 @@ type LeaderWorkerPattern struct {
 	// +kubebuilder:validation:Schemaless
 	WorkerTemplatePatch *runtime.RawExtension `json:"workerTemplatePatch,omitempty"`
 
-	// SharedServiceSelection indicates the service policy of the role. When unset, a RoleInstanceSet
-	// role resolves to LeaderOnly and any other workload type resolves to All. Switching the policy
+	// SharedServiceSelection indicates the service policy of the role. When unset, the role
+	// resolves to LeaderOnly under leaderWorkerPattern and All without it. Switching the policy
 	// changes pod hostname/subdomain, which are immutable fields, so it triggers a rolling
 	// replacement of the role instances.
 	//
@@ -705,6 +700,7 @@ type RoleStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:storageversion
 // +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
+// +kubebuilder:printcolumn:name="DEGRADED",type="string",JSONPath=".status.conditions[?(@.type=='Degraded')].status",description="Whether automatic recovery is exhausted"
 // +kubebuilder:printcolumn:name="PROGRESSING",type="string",JSONPath=".status.conditions[?(@.type=='Progressing')].reason",description="Current progress or blocker reason"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:resource:shortName={rbg}
@@ -724,6 +720,10 @@ type RoleBasedGroupConditionType string
 const (
 	// RoleBasedGroupReady means the rbg is available.
 	RoleBasedGroupReady RoleBasedGroupConditionType = "Ready"
+
+	// RoleBasedGroupDegraded indicates that automatic recovery is exhausted for
+	// one or more current-generation RoleInstanceSets.
+	RoleBasedGroupDegraded RoleBasedGroupConditionType = "Degraded"
 
 	// RoleBasedGroupProgressing means rbg is progressing.
 	RoleBasedGroupProgressing RoleBasedGroupConditionType = "Progressing"
